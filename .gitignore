@@ -1,0 +1,12 @@
+# Build output
+dist/
+vendor/
+
+# macOS / IDE
+.DS_Store
+.vscode/
+.ivol/
+
+# Agent working memory (local only)
+CURRENT_TASK.md
+AI_INSTRUCTIONS.md

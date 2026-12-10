@@ -169,14 +169,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private var savedSlotTypes: [Int: Int] = [:]  // slot types before K1 press, restored on release
 
-    /// Idle menu-bar text next to the icon: empty normally; battery only when low or charging.
+    /// Idle menu-bar text next to the icon: battery percent (⚡ while charging, ⚠︎ when low).
     private var baseTitle: String {
         if !connected { return "" }
         let b = sdk.battery
         guard b.percent >= 0 else { return "" }
         if b.charging { return "⚡\(b.percent)%" }
-        if b.low || b.percent <= 20 { return "\(b.percent)%" }
-        return ""
+        if b.low || b.percent <= 20 { return "⚠︎\(b.percent)%" }
+        return "\(b.percent)%"
+    }
+
+    /// Ivan (2026-12-10): indicator light should be minimal. Applied once on first SDK connection.
+    private func applyDefaultLightOnce() {
+        let key = "minBrightnessApplied"
+        guard !UserDefaults.standard.bool(forKey: key), !sdk.light.slots.isEmpty else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        sdk.setAllOnBrightness(1)
+        for s in sdk.light.slots { sdk.setSlotBrightness(s.index, 1) }
+        Log.shared.write("default light: brightness 1 applied")
     }
 
     private var invertKnob: Bool {
@@ -213,7 +223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !CGPreflightPostEventAccess() { _ = CGRequestPostEventAccess() }
         Log.shared.write("post event access=\(CGPreflightPostEventAccess())")
         sdk.onBattery = { [weak self] _ in self?.refreshIdle() }
-        sdk.onLight = { [weak self] _ in self?.rebuildHistory() }
+        sdk.onLight = { [weak self] _ in self?.applyDefaultLightOnce(); self?.rebuildHistory() }
         sdk.onPower = { [weak self] in self?.rebuildHistory() }
         sdk.onConnection = { [weak self] _ in self?.refreshIdle() }
         sdk.start()

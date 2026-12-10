@@ -46,7 +46,8 @@ DispatchQueue.global().async {
     get("getDeviceBattery"); get("getDeviceChargingStatus")
     get("getDeviceIndicatorLightAllParams")
     get("getDeviceSupportLedEffect"); get("getDeviceLedEffect")
-    // Optional setter: sdk_probe <fn> <a> [b]
+    // Optional getter: sdk_probe getXxx ; setter: sdk_probe <fn> <a> [b]
+    if args.count == 1 { get(args[0]) }
     if args.count >= 2 {
         let a = Int32(args[1])!
         if args.count >= 3 {

@@ -169,17 +169,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private var savedSlotTypes: [Int: Int] = [:]  // slot types before K1 press, restored on release
 
-    /// Idle menu-bar title: device name + battery.
+    /// Idle menu-bar text next to the icon: empty normally; battery only when low or charging.
     private var baseTitle: String {
-        if !connected { return "AU05 ⨯" }
+        if !connected { return "" }
         let b = sdk.battery
-        guard b.percent >= 0 else { return "AU05" }
-        let mark = b.charging ? "⚡" : (b.low || b.percent <= 20 ? "⚠︎" : "")
-        return "AU05 \(mark)\(b.percent)%"
+        guard b.percent >= 0 else { return "" }
+        if b.charging { return "⚡\(b.percent)%" }
+        if b.low || b.percent <= 20 { return "\(b.percent)%" }
+        return ""
+    }
+
+    private var invertKnob: Bool {
+        get { UserDefaults.standard.bool(forKey: "invertKnob") }
+        set { UserDefaults.standard.set(newValue, forKey: "invertKnob") }
+    }
+
+    /// Knob rotation arrives via the SDK (firmware stops sending the HID wheel once the SDK is connected),
+    /// so re-create the scroll ourselves. Default: index 4 = clockwise = scroll down.
+    private func sdkKey(_ index: Int, _ status: Int) {
+        switch index {
+        case 4, 5:
+            let cw = (index == 4) != invertKnob
+            postScroll(cw ? -1 : 1)
+            show(cw ? .knobRight : .knobLeft, true)
+        default:
+            Log.shared.write("sdk key index=\(index) status=\(status)")
+            if status == 1 { show(.knobPress, true) }
+        }
+    }
+
+    private func postScroll(_ lines: Int32) {
+        guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                              wheel1: lines, wheel2: 0, wheel3: 0) else { return }
+        e.post(tap: .cghidEventTap)
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        setTitle("AU05")
+        item.button?.image = Self.remoteIcon
+        item.button?.imagePosition = .imageLeft
+        setTitle("")
+        sdk.onKey = { [weak self] i, s in self?.sdkKey(i, s) }
+        // Posting scroll events needs Accessibility / "post events" access.
+        if !CGPreflightPostEventAccess() { _ = CGRequestPostEventAccess() }
+        Log.shared.write("post event access=\(CGPreflightPostEventAccess())")
         sdk.onBattery = { [weak self] _ in self?.refreshIdle() }
         sdk.onLight = { [weak self] _ in self?.rebuildHistory() }
         sdk.onConnection = { [weak self] _ in self?.refreshIdle() }
@@ -204,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Log.shared.write("input monitoring granted=\(granted)")
         if !granted {
             statusLine.title = "AU05: allow Input Monitoring, then restart"
-            setTitle("AU05 ⚠︎")
+            setTitle("⚠︎")
         }
         watcher.start()
         // Enable launch at login once by default; the user can turn it off in the menu.
@@ -221,9 +253,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setTitle(_ s: String) {
-        item.button?.title = s
+        item.button?.title = s.isEmpty ? "" : " " + s
         item.button?.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+        item.button?.appearsDisabled = !connected
     }
+
+    /// Menu-bar template icon: the AU05 remote — rounded body, knob on top, three keys below.
+    static let remoteIcon: NSImage = {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+            let body = NSBezierPath(roundedRect: NSRect(x: 4.5, y: 0.75, width: 9, height: 16.5), xRadius: 3.2, yRadius: 3.2)
+            body.lineWidth = 1.4
+            body.stroke()
+            // Knob: ring with a pointer notch.
+            let knob = NSBezierPath(ovalIn: NSRect(x: 6.3, y: 10.3, width: 5.4, height: 5.4))
+            knob.lineWidth = 1.3
+            knob.stroke()
+            NSBezierPath(rect: NSRect(x: 8.4, y: 13.6, width: 1.2, height: 2.1)).fill()
+            // Keys: mic (K1) + two small keys.
+            NSBezierPath(roundedRect: NSRect(x: 6.6, y: 5.6, width: 4.8, height: 3.0), xRadius: 1, yRadius: 1).fill()
+            NSBezierPath(roundedRect: NSRect(x: 6.6, y: 2.6, width: 2.0, height: 2.0), xRadius: 0.6, yRadius: 0.6).fill()
+            NSBezierPath(roundedRect: NSRect(x: 9.4, y: 2.6, width: 2.0, height: 2.0), xRadius: 0.6, yRadius: 0.6).fill()
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }()
 
     private var titleIdle = true  // false while a pressed control is shown in the menu bar
 
@@ -328,6 +384,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lightItem.submenu = lm
         menu.addItem(lightItem)
 
+        let inv = NSMenuItem(title: "Invert knob scroll direction", action: #selector(toggleInvertKnob), keyEquivalent: "")
+        inv.target = self
+        inv.state = invertKnob ? .on : .off
+        menu.addItem(inv)
+
         let talk = action("Breathe while K1 held", #selector(toggleBreatheOnTalk), 0)
         talk.state = breatheOnTalk ? .on : .off
         lm.addItem(talk)
@@ -384,6 +445,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleBreatheOnTalk() { breatheOnTalk.toggle(); rebuildHistory() }
+    @objc private func toggleInvertKnob() { invertKnob.toggle(); rebuildHistory() }
     @objc private func refreshDevice() { sdk.refreshBattery(); sdk.refreshLight() }
     @objc private func setMode(_ i: NSMenuItem) { sdk.setCurrentMode(i.tag) }
     @objc private func setAllTypes(_ i: NSMenuItem) { for s in sdk.light.slots { sdk.setSlotType(s.index, i.tag) } }

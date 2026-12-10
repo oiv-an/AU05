@@ -33,6 +33,9 @@ final class VendorSDK {
     var onLight: (LightParams) -> Void = { _ in }
     var onConnection: (Bool) -> Void = { _ in }
     var onMessage: (String, [String: Any]) -> Void = { _, _ in }
+    /// Control events delivered through the SDK (index, status). With the SDK connected the firmware
+    /// stops sending the knob as a HID wheel and reports it here instead: index 4/5 = rotation steps.
+    var onKey: (Int, Int) -> Void = { _, _ in }
 
     private(set) var deviceId: String?
     private(set) var loaded = false
@@ -200,6 +203,8 @@ final class VendorSDK {
         case "deviceIndicatorLightCurrentMode":
             light.currentMode = i("mode")
             onLight(light)
+        case "deviceKeyEvent":
+            onKey(i("index"), i("status"))
         default:
             // Unknown messages logged to find knob/key events delivered through the SDK.
             Log.shared.write("sdk msg \(String(data: data, encoding: .utf8)?.replacingOccurrences(of: "\n", with: " ") ?? "")")

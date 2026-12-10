@@ -4,7 +4,7 @@ A tiny native macOS menu-bar app that replaces Ulanzi Studio for the **Ulanzi Vi
 (USB dongle `0xFFF1:0x00DD`).
 
 - Shows which control was pressed right in the menu bar (`K1 🎙`, `K2 ✓`, `K3 ✕`, `Knob ↻/↺`).
-- Shows the battery level in the menu bar (`AU05 70%`, ⚡ while charging, ⚠︎ when low).
+- Menu-bar icon of the remote; battery shown in the menu, and next to the icon only when low or charging.
 - Indicator light menu: steady / breathing, brightness, breathing speed, per LED slot.
 - Optional: LEDs breathe while K1 (push-to-talk) is held.
 - Launch at login, auto-update from GitHub Releases (checked once a day).

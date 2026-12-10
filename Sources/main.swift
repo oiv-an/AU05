@@ -214,6 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Log.shared.write("post event access=\(CGPreflightPostEventAccess())")
         sdk.onBattery = { [weak self] _ in self?.refreshIdle() }
         sdk.onLight = { [weak self] _ in self?.rebuildHistory() }
+        sdk.onPower = { [weak self] in self?.rebuildHistory() }
         sdk.onConnection = { [weak self] _ in self?.refreshIdle() }
         sdk.start()
         Updater.shared.log = { Log.shared.write($0) }
@@ -406,6 +407,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                        sel: #selector(setAllBrightness(_:)), base: 0))
         lm.addItem(sub("All breathe speed", values: Array(1...5), current: p.slots.first?.breatheLevel ?? -1,
                        sel: #selector(setAllBreathe(_:)), base: 0))
+        lm.addItem(sub("All light time (workTime)", values: [3, 5, 10, 20, 30, 60], current: p.slots.first?.workTime ?? -1,
+                       sel: #selector(setAllWorkTime(_:)), base: 0))
         lm.addItem(.separator())
 
         for s in p.slots {
@@ -419,6 +422,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lm.addItem(si)
         }
         lm.addItem(sub("Current mode (raw)", values: [0, 1, 2, 3], current: p.currentMode, sel: #selector(setMode(_:)), base: 0))
+
+        // Power: device timers (seconds). Standby = lights off, sleep = deep sleep.
+        let pwItem = NSMenuItem(title: "Sleep", action: nil, keyEquivalent: "")
+        let pw = NSMenu()
+        pwItem.submenu = pw
+        menu.addItem(pwItem)
+        pw.addItem(timeSub("Standby (lights off) after", values: [15, 30, 60, 120, 300, 600],
+                           current: sdk.standbyTime, sel: #selector(setStandby(_:))))
+        pw.addItem(timeSub("Deep sleep after", values: [300, 600, 1800, 3600, 7200],
+                           current: sdk.sleepTime, sel: #selector(setSleep(_:))))
         lm.addItem(.separator())
         lm.addItem(action("Refresh", #selector(refreshDevice), 0))
     }
@@ -444,6 +457,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return it
     }
 
+    private func fmt(_ s: Int) -> String { s < 0 ? "—" : (s < 60 ? "\(s) s" : (s % 60 == 0 ? "\(s / 60) min" : "\(s) s")) }
+
+    private func timeSub(_ title: String, values: [Int], current: Int, sel: Selector) -> NSMenuItem {
+        let it = NSMenuItem(title: "\(title): \(fmt(current))", action: nil, keyEquivalent: "")
+        let m = NSMenu()
+        for v in values {
+            let x = action(fmt(v), sel, v)
+            if v == current { x.state = .on }
+            m.addItem(x)
+        }
+        it.submenu = m
+        return it
+    }
+
+    @objc private func setStandby(_ i: NSMenuItem) { sdk.setStandbyTime(i.tag) }
+    @objc private func setSleep(_ i: NSMenuItem) { sdk.setSleepTime(i.tag) }
+    @objc private func setAllWorkTime(_ i: NSMenuItem) { for s in sdk.light.slots { sdk.setSlotWorkTime(s.index, i.tag) } }
     @objc private func toggleBreatheOnTalk() { breatheOnTalk.toggle(); rebuildHistory() }
     @objc private func toggleInvertKnob() { invertKnob.toggle(); rebuildHistory() }
     @objc private func refreshDevice() { sdk.refreshBattery(); sdk.refreshLight() }

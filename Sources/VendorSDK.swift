@@ -41,6 +41,10 @@ final class VendorSDK {
     private(set) var loaded = false
     private(set) var battery = BatteryInfo()
     private(set) var light = LightParams()
+    /// Device power timers in seconds (factory: standby 300, sleep 3600). -1 = unknown.
+    private(set) var standbyTime = -1
+    private(set) var sleepTime = -1
+    var onPower: () -> Void = {}
     private var handle: UnsafeMutableRawPointer?
 
     private typealias InitFn = @convention(c) (UnsafePointer<CChar>, Bool) -> Void
@@ -111,13 +115,25 @@ final class VendorSDK {
         initFn("BF1C7D81", false)
         loaded = true
         // Battery is also pushed by the device; poll as a safety net.
-        Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { _ in VendorSDK.shared.refreshBattery() }
+        Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { _ in VendorSDK.shared.refreshBattery() }
     }
 
     // MARK: requests
 
     func refreshBattery() { get("getDeviceBattery") }
     func refreshLight() { get("getDeviceIndicatorLightAllParams") }
+    func refreshPower() {
+        get("getDeviceStandbyTime")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.get("getDeviceSleepTime") }
+    }
+    func setStandbyTime(_ s: Int) { set1("setDeviceStandbyTime", s); powerRefreshSoon() }
+    func setSleepTime(_ s: Int) { set1("setDeviceSleepTime", s); powerRefreshSoon() }
+    /// Per-slot `workTime` — how long the indicator stays lit (unit to be confirmed on device).
+    func setSlotWorkTime(_ slot: Int, _ v: Int) { set2("setDeviceIndicatorLightWorkModeTime", slot, v); refreshLightSoon() }
+
+    private func powerRefreshSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.refreshPower() }
+    }
 
     func setCurrentMode(_ m: Int) { set1("setDeviceIndicatorLightCurrentMode", m); refreshLightSoon() }
     func setAllOnBrightness(_ v: Int) { set1("setDeviceIndicatorLightAllOnModeBrightnessLevel", v); refreshLightSoon() }
@@ -166,6 +182,7 @@ final class VendorSDK {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.refreshBattery()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self?.refreshLight() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { self?.refreshPower() }
         }
     }
 
@@ -203,6 +220,14 @@ final class VendorSDK {
         case "deviceIndicatorLightCurrentMode":
             light.currentMode = i("mode")
             onLight(light)
+        case "deviceStandbyTime":
+            standbyTime = i("time")
+            Log.shared.write("sdk standby=\(standbyTime)s")
+            onPower()
+        case "deviceSleepTime":
+            sleepTime = i("time")
+            Log.shared.write("sdk sleep=\(sleepTime)s")
+            onPower()
         case "deviceKeyEvent":
             onKey(i("index"), i("status"))
         default:

@@ -45,6 +45,9 @@ final class VendorSDK {
     private(set) var standbyTime = -1
     private(set) var sleepTime = -1
     var onPower: () -> Void = {}
+    /// Device reports its own standby state: true = asleep (lights off, no SDK replies).
+    private(set) var asleep = false
+    var onSleepState: (Bool) -> Void = { _ in }
     private var handle: UnsafeMutableRawPointer?
 
     private typealias InitFn = @convention(c) (UnsafePointer<CChar>, Bool) -> Void
@@ -228,6 +231,10 @@ final class VendorSDK {
             sleepTime = i("time")
             Log.shared.write("sdk sleep=\(sleepTime)s")
             onPower()
+        case "deviceStandbyStatus":
+            asleep = i("status") == 1
+            Log.shared.write("sdk standbyStatus asleep=\(asleep)")
+            onSleepState(asleep)
         case "deviceKeyEvent":
             onKey(i("index"), i("status"))
         default:

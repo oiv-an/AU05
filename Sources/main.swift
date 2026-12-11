@@ -174,9 +174,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !connected { return "" }
         let b = sdk.battery
         guard b.percent >= 0 else { return "" }
+        if sdk.asleep { return "💤\(b.percent)%" }
         if b.charging { return "⚡\(b.percent)%" }
         if b.low || b.percent <= 20 { return "⚠︎\(b.percent)%" }
         return "\(b.percent)%"
+    }
+
+    /// Ivan (2026-12-10): «если провод подключён, то микрофон не должен засыпать».
+    /// While charging we push long standby/sleep timers; on unplug the user's timers are restored.
+    private var stayAwakeOnUSB: Bool {
+        get { UserDefaults.standard.object(forKey: "stayAwakeOnUSB") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "stayAwakeOnUSB") }
+    }
+    /// User-chosen timers (seconds), what the device gets on battery.
+    private var userStandby: Int {
+        get { UserDefaults.standard.object(forKey: "userStandby") as? Int ?? 60 }
+        set { UserDefaults.standard.set(newValue, forKey: "userStandby") }
+    }
+    private var userSleep: Int {
+        get { UserDefaults.standard.object(forKey: "userSleep") as? Int ?? 3600 }
+        set { UserDefaults.standard.set(newValue, forKey: "userSleep") }
+    }
+    static let chargingStandby = 65535  // device max (uint16 seconds ≈ 18 h)
+    private var appliedCharging: Bool?
+
+    private func applyPowerPolicy() {
+        guard sdk.deviceId != nil, sdk.battery.percent >= 0 else { return }
+        let charging = sdk.battery.charging && stayAwakeOnUSB
+        guard appliedCharging != charging else { return }
+        appliedCharging = charging
+        if charging {
+            sdk.setStandbyTime(Self.chargingStandby)
+            sdk.setSleepTime(Self.chargingStandby)
+        } else {
+            sdk.setStandbyTime(userStandby)
+            sdk.setSleepTime(userSleep)
+        }
+        Log.shared.write("power policy: charging=\(charging)")
     }
 
     /// Ivan (2026-12-10): indicator light should be minimal. Applied once on first SDK connection.
@@ -222,7 +256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Posting scroll events needs Accessibility / "post events" access.
         if !CGPreflightPostEventAccess() { _ = CGRequestPostEventAccess() }
         Log.shared.write("post event access=\(CGPreflightPostEventAccess())")
-        sdk.onBattery = { [weak self] _ in self?.refreshIdle() }
+        sdk.onBattery = { [weak self] _ in self?.applyPowerPolicy(); self?.refreshIdle() }
+        sdk.onSleepState = { [weak self] _ in self?.refreshIdle() }
         sdk.onLight = { [weak self] _ in self?.applyDefaultLightOnce(); self?.rebuildHistory() }
         sdk.onPower = { [weak self] in self?.rebuildHistory() }
         sdk.onConnection = { [weak self] _ in self?.refreshIdle() }
@@ -438,10 +473,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pw = NSMenu()
         pwItem.submenu = pw
         menu.addItem(pwItem)
-        pw.addItem(timeSub("Standby (lights off) after", values: [15, 30, 60, 120, 300, 600],
-                           current: sdk.standbyTime, sel: #selector(setStandby(_:))))
+        pw.addItem(NSMenuItem(title: sdk.asleep ? "Remote is asleep (press any key to wake)" : "Remote is awake",
+                              action: nil, keyEquivalent: ""))
+        let usb = NSMenuItem(title: "Never sleep while charging (USB cable)", action: #selector(toggleStayAwake), keyEquivalent: "")
+        usb.target = self
+        usb.state = stayAwakeOnUSB ? .on : .off
+        pw.addItem(usb)
+        pw.addItem(.separator())
+        pw.addItem(timeSub("Sleep (lights off) after", values: [15, 30, 60, 120, 300, 600],
+                           current: userStandby, sel: #selector(setStandby(_:))))
         pw.addItem(timeSub("Deep sleep after", values: [300, 600, 1800, 3600, 7200],
-                           current: sdk.sleepTime, sel: #selector(setSleep(_:))))
+                           current: userSleep, sel: #selector(setSleep(_:))))
+        if sdk.standbyTime >= 0 {
+            pw.addItem(NSMenuItem(title: "Device now: sleep \(fmt(sdk.standbyTime)), deep \(fmt(sdk.sleepTime))",
+                                  action: nil, keyEquivalent: ""))
+        }
         lm.addItem(.separator())
         lm.addItem(action("Refresh", #selector(refreshDevice), 0))
     }
@@ -481,8 +527,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return it
     }
 
-    @objc private func setStandby(_ i: NSMenuItem) { sdk.setStandbyTime(i.tag) }
-    @objc private func setSleep(_ i: NSMenuItem) { sdk.setSleepTime(i.tag) }
+    @objc private func setStandby(_ i: NSMenuItem) {
+        userStandby = i.tag
+        if !(sdk.battery.charging && stayAwakeOnUSB) { sdk.setStandbyTime(i.tag) }
+        rebuildHistory()
+    }
+    @objc private func setSleep(_ i: NSMenuItem) {
+        userSleep = i.tag
+        if !(sdk.battery.charging && stayAwakeOnUSB) { sdk.setSleepTime(i.tag) }
+        rebuildHistory()
+    }
+    @objc private func toggleStayAwake() {
+        stayAwakeOnUSB.toggle()
+        appliedCharging = nil
+        applyPowerPolicy()
+        rebuildHistory()
+    }
     @objc private func setAllWorkTime(_ i: NSMenuItem) { for s in sdk.light.slots { sdk.setSlotWorkTime(s.index, i.tag) } }
     @objc private func toggleBreatheOnTalk() { breatheOnTalk.toggle(); rebuildHistory() }
     @objc private func toggleInvertKnob() { invertKnob.toggle(); rebuildHistory() }

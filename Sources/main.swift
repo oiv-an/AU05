@@ -97,6 +97,8 @@ final class AU05Watcher {
         let size = IOHIDDeviceGetProperty(device, kIOHIDMaxInputReportSizeKey as CFString) as? Int ?? 64
         Log.shared.write("device attached: page=0x\(String(page, radix: 16)) usage=0x\(String(usage, radix: 16)) maxInput=\(size)")
         onConnection(true)
+        // The vendor channel (0xFFFC) belongs to VibeKey; a second report callback here could steal its replies.
+        if page == 0xFFFC { return }
 
         // Raw reports: needed to decode vendor-page events (knob press etc.).
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: max(size, 64))
@@ -145,6 +147,57 @@ final class AU05Watcher {
     }
 }
 
+// MARK: - K1+K2 combo (dictate as task in VoiceCapture)
+
+/// The firmware still sends real HID keys to macOS (K1 = ⌃⌘, K2 = Return, K3 = Esc) through the keyboard
+/// interface, which AU05's IOHIDManager does not see. AU05 only learns about presses via SDK
+/// `deviceKeyEvent` index 0/1/2. So: never synthesize ⌃⌘/Return/Esc (that fought the real keys);
+/// only add ⇧ for the K1+K2 combo and drop the real Return while K1 is held.
+
+/// True while K1 is held (from SDK index 0). Read by the event-tap C callback.
+nonisolated(unsafe) var k1HeldGlobal = false
+/// Combo feature switch, mirrored from UserDefaults for the C callback.
+nonisolated(unsafe) var comboEnabledGlobal = true
+
+enum ReturnFilter {
+    nonisolated(unsafe) static var tap: CFMachPort?
+
+    /// Drops Return (keycode 36) while K1 is held, so K2 used as the "task" modifier types nothing.
+    static func install() -> Bool {
+        let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        guard let t = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: CGEventMask(mask),
+            callback: { _, type, event, _ in
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let t = ReturnFilter.tap { CGEvent.tapEnable(tap: t, enable: true) }
+                    return Unmanaged.passUnretained(event)
+                }
+                if comboEnabledGlobal, k1HeldGlobal,
+                   event.getIntegerValueField(.keyboardEventKeycode) == 36 {
+                    return nil
+                }
+                return Unmanaged.passUnretained(event)
+            }, userInfo: nil)
+        else { return false }
+        tap = t
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0), .commonModes)
+        CGEvent.tapEnable(tap: t, enable: true)
+        return true
+    }
+}
+
+/// Synthetic Shift press/release on top of the current real modifier state (keeps the real ⌃⌘ intact).
+func postShift(_ down: Bool) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    guard let e = CGEvent(keyboardEventSource: src, virtualKey: 56, keyDown: down) else { return }
+    var f = CGEventSource.flagsState(.hidSystemState)
+    if down { f.insert(.maskShift) } else { f.remove(.maskShift) }
+    e.type = .flagsChanged
+    e.flags = f
+    e.post(tap: .cghidEventTap)
+}
+
 // MARK: - Menu bar app
 
 @MainActor
@@ -162,21 +215,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return f
     }()
 
-    private let sdk = VendorSDK.shared
-    private var breatheOnTalk: Bool {
-        get { UserDefaults.standard.bool(forKey: "breatheOnTalk") }
-        set { UserDefaults.standard.set(newValue, forKey: "breatheOnTalk") }
-    }
-    private var savedSlotTypes: [Int: Int] = [:]  // slot types before K1 press, restored on release
+    private let vk = VibeKey.shared
 
     /// Idle menu-bar text next to the icon: battery percent (⚡ while charging, ⚠︎ when low).
     private var baseTitle: String {
         if !connected { return "" }
-        let b = sdk.battery
+        let b = vk.battery
         guard b.percent >= 0 else { return "" }
-        if sdk.asleep { return "💤\(b.percent)%" }
         if b.charging { return "⚡\(b.percent)%" }
-        if b.low || b.percent <= 20 { return "⚠︎\(b.percent)%" }
+        if b.percent <= 20 { return "⚠︎\(b.percent)%" }
         return "\(b.percent)%"
     }
 
@@ -198,70 +245,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let chargingStandby = 65535  // device max (uint16 seconds ≈ 18 h)
     private var appliedCharging: Bool?
 
+    /// Brings the device timers in line with the policy. Timers are read back on every refresh,
+    /// so we write only when the device value differs (write ack updates the stored value).
     private func applyPowerPolicy() {
-        guard sdk.deviceId != nil, sdk.battery.percent >= 0 else { return }
-        let charging = sdk.battery.charging && stayAwakeOnUSB
-        guard appliedCharging != charging else { return }
-        appliedCharging = charging
-        if charging {
-            sdk.setStandbyTime(Self.chargingStandby)
-            sdk.setSleepTime(Self.chargingStandby)
-        } else {
-            sdk.setStandbyTime(userStandby)
-            sdk.setSleepTime(userSleep)
+        guard vk.battery.percent >= 0 else { return }
+        let charging = vk.battery.charging && stayAwakeOnUSB
+        let wantStandby = charging ? Self.chargingStandby : userStandby
+        let wantSleep = charging ? Self.chargingStandby : userSleep
+        if vk.standbyTime >= 0 && vk.standbyTime != wantStandby { vk.setStandbyTime(wantStandby) }
+        if vk.sleepTime >= 0 && vk.sleepTime != wantSleep { vk.setSleepTime(wantSleep) }
+        if appliedCharging != charging {
+            appliedCharging = charging
+            Log.shared.write("power policy: charging=\(charging)")
         }
-        Log.shared.write("power policy: charging=\(charging)")
-    }
-
-    /// Ivan (2026-12-10): indicator light should be minimal. Applied once on first SDK connection.
-    private func applyDefaultLightOnce() {
-        let key = "minBrightnessApplied"
-        guard !UserDefaults.standard.bool(forKey: key), !sdk.light.slots.isEmpty else { return }
-        UserDefaults.standard.set(true, forKey: key)
-        sdk.setAllOnBrightness(1)
-        for s in sdk.light.slots { sdk.setSlotBrightness(s.index, 1) }
-        Log.shared.write("default light: brightness 1 applied")
-    }
-
-    private var invertKnob: Bool {
-        get { UserDefaults.standard.bool(forKey: "invertKnob") }
-        set { UserDefaults.standard.set(newValue, forKey: "invertKnob") }
-    }
-
-    /// Knob rotation arrives via the SDK (firmware stops sending the HID wheel once the SDK is connected),
-    /// so re-create the scroll ourselves. Default: index 4 = clockwise = scroll down.
-    private func sdkKey(_ index: Int, _ status: Int) {
-        switch index {
-        case 4, 5:
-            let cw = (index == 4) != invertKnob
-            postScroll(cw ? -1 : 1)
-            show(cw ? .knobRight : .knobLeft, true)
-        default:
-            Log.shared.write("sdk key index=\(index) status=\(status)")
-            if status == 1 { show(.knobPress, true) }
-        }
-    }
-
-    private func postScroll(_ lines: Int32) {
-        guard let e = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
-                              wheel1: lines, wheel2: 0, wheel3: 0) else { return }
-        e.post(tap: .cghidEventTap)
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item.button?.image = Self.remoteIcon
         item.button?.imagePosition = .imageLeft
         setTitle("")
-        sdk.onKey = { [weak self] i, s in self?.sdkKey(i, s) }
-        // Posting scroll events needs Accessibility / "post events" access.
+        // Posting the synthetic ⇧ and the Return filter tap need "post events" access.
         if !CGPreflightPostEventAccess() { _ = CGRequestPostEventAccess() }
         Log.shared.write("post event access=\(CGPreflightPostEventAccess())")
-        sdk.onBattery = { [weak self] _ in self?.applyPowerPolicy(); self?.refreshIdle() }
-        sdk.onSleepState = { [weak self] _ in self?.refreshIdle() }
-        sdk.onLight = { [weak self] _ in self?.applyDefaultLightOnce(); self?.rebuildHistory() }
-        sdk.onPower = { [weak self] in self?.rebuildHistory() }
-        sdk.onConnection = { [weak self] _ in self?.refreshIdle() }
-        sdk.start()
+        comboEnabledGlobal = comboEnabled
+        Log.shared.write("return filter tap installed=\(ReturnFilter.install())")
+        vk.onChange = { [weak self] in self?.applyPowerPolicy(); self?.refreshIdle() }
+        vk.start()
         Updater.shared.log = { Log.shared.write($0) }
         Updater.shared.onChange = { [weak self] in self?.rebuildHistory() }
         Updater.shared.start()
@@ -276,7 +285,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.statusLine.title = on ? "AU05: connected" : "AU05: disconnected"
             self.setTitle(self.baseTitle)
         }
-        watcher.onEvent = { [weak self] c, down in self?.show(c, down) }
+        watcher.onEvent = { [weak self] c, down in
+            guard let self else { return }
+            self.handleCombo(c, down)
+            self.show(c, down)
+            // A key press means the remote is awake: good moment to read battery if it is still unknown.
+            if down, self.vk.battery.percent < 0, Date().timeIntervalSince(self.lastWakeRefresh) > 60 {
+                self.lastWakeRefresh = Date()
+                self.vk.refresh()
+            }
+        }
         // Input Monitoring permission is required to read keyboard-class HID devices.
         let granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         Log.shared.write("input monitoring granted=\(granted)")
@@ -334,28 +352,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildHistory()
     }
 
-    /// Variant 3: LEDs breathe while K1 (talk) is held, previous slot types restored on release.
-    private func talkLight(_ down: Bool) {
-        guard breatheOnTalk, sdk.deviceId != nil, !sdk.light.slots.isEmpty else { return }
-        if down {
-            savedSlotTypes = Dictionary(uniqueKeysWithValues: sdk.light.slots.map { ($0.index, $0.workType) })
-            for s in sdk.light.slots where s.workType != 2 { sdk.setSlotType(s.index, 2) }
-        } else {
-            for (i, t) in savedSlotTypes where t != 2 { sdk.setSlotType(i, t) }
-            savedSlotTypes = [:]
+    private var k1Held = false
+    private var comboShift = false
+    private var lastWakeRefresh = Date.distantPast
+    private var comboEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "comboK1K2Todo") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "comboK1K2Todo"); comboEnabledGlobal = newValue }
+    }
+    @objc private func toggleCombo() { comboEnabled.toggle(); rebuildHistory() }
+
+    /// K1 (native ⌃⌘) held + K2 pressed → hold synthetic ⇧ until shortly after K1 release, so VoiceCapture
+    /// saves the dictation as a task. The real Return from K2 is dropped by ReturnFilter while K1 is held.
+    private func handleCombo(_ c: Control, _ down: Bool) {
+        switch c {
+        case .k1:
+            k1Held = down
+            k1HeldGlobal = down
+            if !down && comboShift {
+                comboShift = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { postShift(false) }
+                Log.shared.write("combo: shift released")
+            }
+        case .k2:
+            if down && k1Held && comboEnabled && !comboShift {
+                comboShift = true
+                postShift(true)
+                Log.shared.write("combo: K1+K2 -> shift held (VoiceCapture todo)")
+            }
+        default: break
         }
     }
 
     private func show(_ c: Control, _ down: Bool) {
         Log.shared.write("EVENT \(c.rawValue) \(down ? "down" : "up")")
-        if c == .k1 { talkLight(down) }
         resetWork?.cancel()
         if down {
             titleIdle = false
             setTitle(c.rawValue)
-            history.insert("\(tf.string(from: Date()))  \(c.rawValue)", at: 0)
-            if history.count > 15 { history.removeLast() }
-            rebuildHistory()
+            // Knob rotation fires dozens of events per turn: keep it out of the menu history.
+            let isRotation = c.rawValue.contains("↻") || c.rawValue.contains("↺")
+            if !isRotation {
+                let stamp = tf.string(from: Date())
+                // Collapse consecutive repeats of the same control into one line with a counter.
+                if let first = history.first, first.contains("  \(c.rawValue)") {
+                    var count = 2
+                    if let r = first.range(of: " ×"), let n = Int(first[r.upperBound...]) { count = n + 1 }
+                    history[0] = "\(stamp)  \(c.rawValue) ×\(count)"
+                } else {
+                    history.insert("\(stamp)  \(c.rawValue)", at: 0)
+                }
+                if history.count > 8 { history.removeLast() }
+                rebuildHistory()
+            }
         }
         // K1 stays visible while held; everything else fades back after 1.5 s.
         if c == .k1 && down { return }
@@ -377,6 +425,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(.separator())
         addDeviceItems()
+        let combo = NSMenuItem(title: "K1 + K2 → dictate as task (⇧)", action: #selector(toggleCombo), keyEquivalent: "")
+        combo.target = self
+        combo.state = comboEnabled ? .on : .off
+        menu.addItem(combo)
         menu.addItem(.separator())
         let upd = NSMenuItem(
             title: Updater.shared.available.map { "Update to \($0.version)…" } ?? "Check for updates…",
@@ -407,74 +459,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildHistory()
     }
 
-    // MARK: battery + light menu
+    // MARK: battery + sleep menu
 
     private func addDeviceItems() {
-        let b = sdk.battery
+        let b = vk.battery
         let batTitle: String
-        if !sdk.loaded {
-            batTitle = "Battery: SDK not found"
+        if !vk.available {
+            batTitle = "Battery: dongle not found"
         } else if b.percent < 0 {
-            batTitle = "Battery: —"
+            batTitle = vk.online ? "Battery: —" : "Battery: — (remote asleep, refreshes every 15 min)"
         } else {
             var s = "Battery: \(b.percent)%  (\(String(format: "%.2f", Double(b.voltage) / 1000)) V)"
             if b.charging { s += "  ⚡ charging" }
-            if b.full { s += "  full" }
-            if b.low { s += "  low!" }
             batTitle = s
         }
         menu.addItem(NSMenuItem(title: batTitle, action: nil, keyEquivalent: ""))
-
-        let lightItem = NSMenuItem(title: "Light", action: nil, keyEquivalent: "")
-        let lm = NSMenu()
-        lightItem.submenu = lm
-        menu.addItem(lightItem)
-
-        let inv = NSMenuItem(title: "Invert knob scroll direction", action: #selector(toggleInvertKnob), keyEquivalent: "")
-        inv.target = self
-        inv.state = invertKnob ? .on : .off
-        menu.addItem(inv)
-
-        let talk = action("Breathe while K1 held", #selector(toggleBreatheOnTalk), 0)
-        talk.state = breatheOnTalk ? .on : .off
-        lm.addItem(talk)
-        lm.addItem(.separator())
-
-        let p = sdk.light
-        lm.addItem(NSMenuItem(title: "All slots:", action: nil, keyEquivalent: ""))
-        // Type values observed: 1, 2. Labels are a guess until verified on the device; 0 tried as "off".
-        for (t, name) in [(1, "  Steady (type 1)"), (2, "  Breathe (type 2)"), (0, "  Off? (type 0)")] {
-            let it = action(name, #selector(setAllTypes(_:)), t)
-            if !p.slots.isEmpty && p.slots.allSatisfy({ $0.workType == t }) { it.state = .on }
-            lm.addItem(it)
-        }
-        lm.addItem(sub("All brightness", values: Array(1...7), current: p.slots.first?.alwaysOnBrightness ?? -1,
-                       sel: #selector(setAllBrightness(_:)), base: 0))
-        lm.addItem(sub("All breathe speed", values: Array(1...5), current: p.slots.first?.breatheLevel ?? -1,
-                       sel: #selector(setAllBreathe(_:)), base: 0))
-        lm.addItem(sub("All light time (workTime)", values: [3, 5, 10, 20, 30, 60], current: p.slots.first?.workTime ?? -1,
-                       sel: #selector(setAllWorkTime(_:)), base: 0))
-        lm.addItem(.separator())
-
-        for s in p.slots {
-            let si = NSMenuItem(title: "Slot \(s.index): type \(s.workType), bright \(s.alwaysOnBrightness), breathe \(s.breatheLevel)",
-                                action: nil, keyEquivalent: "")
-            let sm = NSMenu()
-            sm.addItem(sub("Type", values: [0, 1, 2, 3], current: s.workType, sel: #selector(setSlotType(_:)), base: s.index * 1000))
-            sm.addItem(sub("Brightness", values: Array(1...7), current: s.alwaysOnBrightness, sel: #selector(setSlotBright(_:)), base: s.index * 1000))
-            sm.addItem(sub("Breathe speed", values: Array(1...5), current: s.breatheLevel, sel: #selector(setSlotBreathe(_:)), base: s.index * 1000))
-            si.submenu = sm
-            lm.addItem(si)
-        }
-        lm.addItem(sub("Current mode (raw)", values: [0, 1, 2, 3], current: p.currentMode, sel: #selector(setMode(_:)), base: 0))
+        menu.addItem(action("Refresh battery", #selector(refreshDevice), 0))
 
         // Power: device timers (seconds). Standby = lights off, sleep = deep sleep.
         let pwItem = NSMenuItem(title: "Sleep", action: nil, keyEquivalent: "")
         let pw = NSMenu()
         pwItem.submenu = pw
         menu.addItem(pwItem)
-        pw.addItem(NSMenuItem(title: sdk.asleep ? "Remote is asleep (press any key to wake)" : "Remote is awake",
-                              action: nil, keyEquivalent: ""))
         let usb = NSMenuItem(title: "Never sleep while charging (USB cable)", action: #selector(toggleStayAwake), keyEquivalent: "")
         usb.target = self
         usb.state = stayAwakeOnUSB ? .on : .off
@@ -484,32 +490,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                            current: userStandby, sel: #selector(setStandby(_:))))
         pw.addItem(timeSub("Deep sleep after", values: [300, 600, 1800, 3600, 7200],
                            current: userSleep, sel: #selector(setSleep(_:))))
-        if sdk.standbyTime >= 0 {
-            pw.addItem(NSMenuItem(title: "Device now: sleep \(fmt(sdk.standbyTime)), deep \(fmt(sdk.sleepTime))",
+        if vk.standbyTime >= 0 {
+            pw.addItem(NSMenuItem(title: "Device now: sleep \(fmt(vk.standbyTime)), deep \(fmt(vk.sleepTime))",
                                   action: nil, keyEquivalent: ""))
         }
-        lm.addItem(.separator())
-        lm.addItem(action("Refresh", #selector(refreshDevice), 0))
     }
 
     private func action(_ title: String, _ sel: Selector, _ tag: Int) -> NSMenuItem {
         let it = NSMenuItem(title: title, action: sel, keyEquivalent: "")
         it.target = self
         it.tag = tag
-        it.isEnabled = sdk.deviceId != nil
-        return it
-    }
-
-    /// Submenu of integer values; tag = base + value (base encodes slot index * 1000).
-    private func sub(_ title: String, values: [Int], current: Int, sel: Selector, base: Int) -> NSMenuItem {
-        let it = NSMenuItem(title: "\(title): \(current >= 0 ? String(current) : "—")", action: nil, keyEquivalent: "")
-        let m = NSMenu()
-        for v in values {
-            let x = action("\(v)", sel, base + v)
-            if v == current { x.state = .on }
-            m.addItem(x)
-        }
-        it.submenu = m
+        it.isEnabled = vk.available
         return it
     }
 
@@ -529,34 +520,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func setStandby(_ i: NSMenuItem) {
         userStandby = i.tag
-        if !(sdk.battery.charging && stayAwakeOnUSB) { sdk.setStandbyTime(i.tag) }
+        applyPowerPolicy()
         rebuildHistory()
     }
     @objc private func setSleep(_ i: NSMenuItem) {
         userSleep = i.tag
-        if !(sdk.battery.charging && stayAwakeOnUSB) { sdk.setSleepTime(i.tag) }
+        applyPowerPolicy()
         rebuildHistory()
     }
     @objc private func toggleStayAwake() {
         stayAwakeOnUSB.toggle()
-        appliedCharging = nil
         applyPowerPolicy()
         rebuildHistory()
     }
-    @objc private func setAllWorkTime(_ i: NSMenuItem) { for s in sdk.light.slots { sdk.setSlotWorkTime(s.index, i.tag) } }
-    @objc private func toggleBreatheOnTalk() { breatheOnTalk.toggle(); rebuildHistory() }
-    @objc private func toggleInvertKnob() { invertKnob.toggle(); rebuildHistory() }
-    @objc private func refreshDevice() { sdk.refreshBattery(); sdk.refreshLight() }
-    @objc private func setMode(_ i: NSMenuItem) { sdk.setCurrentMode(i.tag) }
-    @objc private func setAllTypes(_ i: NSMenuItem) { for s in sdk.light.slots { sdk.setSlotType(s.index, i.tag) } }
-    @objc private func setAllBrightness(_ i: NSMenuItem) {
-        sdk.setAllOnBrightness(i.tag)
-        for s in sdk.light.slots { sdk.setSlotBrightness(s.index, i.tag) }
-    }
-    @objc private func setAllBreathe(_ i: NSMenuItem) { for s in sdk.light.slots { sdk.setSlotBreatheLevel(s.index, i.tag) } }
-    @objc private func setSlotType(_ i: NSMenuItem) { sdk.setSlotType(i.tag / 1000, i.tag % 1000) }
-    @objc private func setSlotBright(_ i: NSMenuItem) { sdk.setSlotBrightness(i.tag / 1000, i.tag % 1000) }
-    @objc private func setSlotBreathe(_ i: NSMenuItem) { sdk.setSlotBreatheLevel(i.tag / 1000, i.tag % 1000) }
+    @objc private func refreshDevice() { vk.refresh() }
 
     @objc private func checkUpdates() { Updater.shared.openAvailable() }
     @objc private func openLog() { NSWorkspace.shared.open(logURL) }
